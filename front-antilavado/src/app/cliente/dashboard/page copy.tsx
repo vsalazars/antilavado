@@ -18,13 +18,11 @@ import {
   ChevronRight,
   FileText,
   Folder,
-  Info,
   FileType,
   Search,
   X,
   Highlighter,
   CalendarDays,
-  Hash,
 } from "lucide-react";
 
 import {
@@ -32,7 +30,6 @@ import {
   SheetContent,
   SheetHeader,
   SheetTitle,
-  SheetTrigger,
   SheetDescription,
 } from "@/components/ui/sheet";
 
@@ -55,8 +52,10 @@ type SearchResult = {
   nombre_archivo: string; ruta_relativa: string; size_bytes: number; num_paginas: number | null;
   score: number | null; snippet: string; page_text?: string; // opcional si el backend lo envía
 };
+type Facet = { tipo: DocType; c: number };
+type Engine = "web" | "phrase" | "prox" | "trgm" | "hybrid";
 type SearchResponse = {
-  query: string; engine: "fts" | "trgm"; count: number; results: SearchResult[];
+  query: string; engine: Engine; count: number; results: SearchResult[]; facets?: Facet[];
 };
 
 const DOC_TYPES: DocType[] = ["norma", "lineamiento", "guia", "manual", "procedimiento"];
@@ -91,12 +90,10 @@ function highlightClient(text: string, term: string) {
 function buildNativePdfUrl(filePath: string, page?: number, zoom?: string) {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const absoluteFile = new URL(filePath, origin).toString();
-
   const hash = new URLSearchParams();
   if (page && page > 0) hash.set("page", String(page));
-  if (zoom) hash.set("zoom", zoom); // no estándar en todos, pero a veces lo respeta Chrome
+  if (zoom) hash.set("zoom", zoom);
   const h = hash.toString();
-
   return h ? `${absoluteFile}#${h}` : absoluteFile;
 }
 
@@ -120,9 +117,12 @@ export default function ClienteDashboardPage() {
   const [selectedDoc, setSelectedDoc] = useState<Documento | null>(null);
   const [selectedPage, setSelectedPage] = useState<number | null>(null);
 
-  // Búsqueda
+  // Búsqueda avanzada
   const [q, setQ] = useState("");
   const [searchQ, setSearchQ] = useState("");
+  // Simplificado: solo usamos "hybrid" (tipo Google) y "phrase" (exacta)
+  const [engine, setEngine] = useState<Engine>("hybrid");
+  const [filterTipo, setFilterTipo] = useState<DocType | null>(null);
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchData, setSearchData] = useState<SearchResponse | null>(null);
@@ -200,11 +200,12 @@ export default function ClienteDashboardPage() {
     return r;
   }, [q, tree]);
 
-  // Construir URL de búsqueda
+  // Construir URL de búsqueda (usa /cliente/buscar2)
   function buildSearchUrl(qs: string) {
-    const p = new URLSearchParams({ q: qs, limit: "20", offset: "0" });
+    const p = new URLSearchParams({ q: qs, limit: "20", offset: "0", engine });
+    if (filterTipo) p.set("tipo", filterTipo);
     if (showFullPage) p.set("full_page", "true");
-    return `/api/cliente/buscar?${p.toString()}`;
+    return `/api/cliente/buscar2?${p.toString()}`;
   }
 
   // Ejecutar búsqueda (debounce)
@@ -227,9 +228,9 @@ export default function ClienteDashboardPage() {
       }
     }, 300);
     return () => { cancel = true; clearTimeout(t); };
-  }, [searchQ, showFullPage]);
+  }, [searchQ, engine, filterTipo, showFullPage]);
 
-  // Abrir PDF en modal (visor nativo)
+  // Abrir PDF
   function openPdfFromResult(r: SearchResult) {
     const d = byId.get(r.doc_id) || null;
     setSelectedDoc(d);
@@ -242,11 +243,17 @@ export default function ClienteDashboardPage() {
     setPdfOpen(true);
   }
 
+  // Texto mostrado en el estado según motor simple
+  const ENGINE_SIMPLE_LABEL = {
+    hybrid: "Tipo Google",
+    phrase: "Coincidencia exacta",
+  } as const;
+
   return (
     <main className="mx-auto max-w-screen-2xl px-4 py-6 space-y-6">
       {/* Header */}
       <header className="flex items-center justify-between">
-        <h1 className="text-xl sm:text-2xl font-semibold">Repositorio documental en materia de antilavado de recursos</h1>
+        <h1 className="text-xl sm:text-2xl font-semibold">Almacén de información en materia de antilavado de dinero</h1>
         <form action="/api/auth/logout" method="post">
           <button className="inline-flex items-center rounded-md border px-3 py-2 text-sm">Cerrar sesión</button>
         </form>
@@ -336,31 +343,103 @@ export default function ClienteDashboardPage() {
             <Card className="overflow-hidden">
               <CardHeader className="border-b">
                 <CardTitle className="text-base flex items-center gap-2">
-                  <Search className="h-4 w-4" /> Buscar dentro del repositorio
+                  <Search className="h-4 w-4" /> Buscar dentro del almacén
                 </CardTitle>
-                <div className="mt-2 flex items-center gap-2">
+
+                {/* Query + motor simplificado */}
+                <div className="mt-2 flex items-center gap-2 flex-wrap">
                   <Input
                     value={searchQ}
                     onChange={(e) => setSearchQ(e.target.value)}
                     placeholder='Ej. "beneficiario controlador"'
+                    className="max-w-xl"
                   />
                   {searchQ ? (
                     <Button variant="ghost" size="icon" aria-label="Limpiar" onClick={() => setSearchQ("")}>
                       <X className="h-4 w-4" />
                     </Button>
                   ) : null}
-                  <Badge variant="outline">Motor: {searchData?.engine ? searchData.engine.toUpperCase() : "—"}</Badge>
+
+                  <div className="flex items-stretch gap-1 flex-wrap">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={engine === "hybrid" ? "default" : "outline"}
+                      onClick={() => setEngine("hybrid")}
+                      className="h-9 px-3 py-2"
+                    >
+                      <div className="flex flex-col leading-tight items-start">
+                        <span className="text-[12px] font-medium">Búsqueda</span>
+                        <span className="text-[10px] text-muted-foreground">Mejor resultado</span>
+                      </div>
+                    </Button>
+
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={engine === "phrase" ? "default" : "outline"}
+                      onClick={() => setEngine("phrase")}
+                      className="h-9 px-3 py-2"
+                    >
+                      <div className="flex flex-col leading-tight items-start">
+                        <span className="text-[12px] font-medium">Coincidencia exacta</span>
+                        <span className="text-[10px] text-muted-foreground">Frase textual</span>
+                      </div>
+                    </Button>
+                  </div>
                 </div>
 
+                {/* Estado y switches */}
                 <div className="mt-2 flex items-center justify-between">
                   <div className="text-xs text-muted-foreground">
                     {searchBusy ? "Buscando…" : searchData ? `${searchData.count} resultados` : "—"}
+                    {searchData?.engine ? (
+                      <span className="ml-2">
+                        · Modo: <b>{ENGINE_SIMPLE_LABEL[searchData.engine as "hybrid" | "phrase"] ?? "Tipo Google"}</b>
+                      </span>
+                    ) : null}
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="text-xs text-muted-foreground">Ver página completa</span>
                     <Switch checked={showFullPage} onCheckedChange={setShowFullPage} />
                   </div>
                 </div>
+
+                {/* Facetas (chips por tipo) */}
+                {searchData?.facets && searchData.facets.length > 0 && (
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={!filterTipo ? "default" : "outline"}
+                      onClick={() => setFilterTipo(null)}
+                      className="h-7"
+                    >
+                      Todos
+                      <span className="ml-2 rounded bg-background/50 px-1 text-[10px]">
+                        {searchData.facets.reduce((acc, f) => acc + f.c, 0)}
+                      </span>
+                    </Button>
+                    {DOC_TYPES.map((t) => {
+                      const f = searchData.facets!.find((x) => x.tipo === t);
+                      const c = f?.c ?? 0;
+                      return (
+                        <Button
+                          key={t}
+                          type="button"
+                          size="sm"
+                          variant={filterTipo === t ? "default" : "outline"}
+                          onClick={() => setFilterTipo(filterTipo === t ? null : t)}
+                          className="h-7 capitalize"
+                          disabled={c === 0}
+                        >
+                          {t}
+                          <span className="ml-2 rounded bg-background/50 px-1 text-[10px]">{c}</span>
+                        </Button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {searchError && <div className="text-sm text-red-600 mt-2">{searchError}</div>}
               </CardHeader>
@@ -383,7 +462,7 @@ export default function ClienteDashboardPage() {
                                 type="button"
                                 className="font-medium truncate text-left"
                                 onClick={() => openPdfFromResult(r)}
-                                title="Abrir en modal"
+                                title="Abrir en visor"
                               >
                                 {r.titulo}
                               </button>
@@ -421,14 +500,14 @@ export default function ClienteDashboardPage() {
                                   Ver en el documento
                                 </Button>
 
-                                {/* Acceso directo al visor nativo en nueva pestaña con #page */}
+                                {/* Acceso directo al visor nativo */}
                                 <a
                                   href={buildNativePdfUrl(`/api/files/${r.tipo}/${encodeURIComponent(r.nombre_archivo)}`, r.pagina, "page-width")}
                                   target="_blank"
                                   rel="noreferrer"
                                   className="text-xs underline ml-2"
                                 >
-                                  Abrir PDF en nueva pestaña (pág. {r.pagina})
+                                  Abrir PDF en pestaña (pág. {r.pagina})
                                 </a>
                               </div>
                             </div>
@@ -495,15 +574,12 @@ export default function ClienteDashboardPage() {
                       "page-width"
                     );
                     return (
-                      <>
-                        {/* key=src fuerza recarga/salto al cambiar selectedPage */}
-                        <embed
-                          key={src}
-                          src={src}
-                          type="application/pdf"
-                          className="w-full h-[90vh] block"
-                        />
-                      </>
+                      <embed
+                        key={src}
+                        src={src}
+                        type="application/pdf"
+                        className="w-full h-[90vh] block"
+                      />
                     );
                   })() : (
                     <div className="p-6 text-sm text-muted-foreground">Sin documento.</div>

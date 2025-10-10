@@ -12,9 +12,11 @@ router = APIRouter(prefix="/cliente", tags=["Cliente - Búsqueda"])
 Engine = Literal["web", "fts", "phrase", "prox", "trgm", "hybrid"]
 DocTypeLiteral = Literal["norma", "lineamiento", "guia", "manual", "procedimiento"]
 
+
 class Facet(TypedDict):
     tipo: DocTypeLiteral
     c: int
+
 
 class SearchResult(TypedDict, total=False):
     doc_id: int
@@ -30,12 +32,14 @@ class SearchResult(TypedDict, total=False):
     snippet: str
     page_text: Optional[str]
 
+
 class SearchResponse(TypedDict):
     query: str
     engine: Engine
     count: int
     results: List[SearchResult]
     facets: List[Facet]
+
 
 # -------- helpers --------
 def _normalize_engine(engine: str) -> Engine:
@@ -44,10 +48,16 @@ def _normalize_engine(engine: str) -> Engine:
         return "web"
     if e in ("fts", "phrase", "prox", "trgm", "hybrid"):
         return e  # type: ignore[return-value]
-    raise HTTPException(status_code=400, detail="engine inválido (usa web|fts|phrase|prox|trgm|hybrid)")
+    raise HTTPException(
+        status_code=400,
+        detail="engine inválido (usa web|fts|phrase|prox|trgm|hybrid)",
+    )
+
 
 def _build_proximity_tsquery_str(q: str, k: int = 3) -> str:
+    # Convierte una cadena a tsquery de proximidad: "a <k> b <k> c"
     import re
+
     toks = [t for t in re.findall(r"[0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+", q, flags=re.UNICODE)]
     toks = [t.lower() for t in toks if t.strip()]
     if not toks:
@@ -56,20 +66,27 @@ def _build_proximity_tsquery_str(q: str, k: int = 3) -> str:
         return toks[0]
     return f" <{k}> ".join(toks)
 
-# -------- SQL snippets --------
-FTS_RANK = "ts_rank(c.ts, q.tsq)"
-FTS_MATCH = "c.ts @@ q.tsq"
+
+# -------- constantes SQL --------
+# Usamos c.tsv_es (no c.ts)
+FTS_RANK = "ts_rank(c.tsv_es, q.tsq)"
+FTS_MATCH = "c.tsv_es @@ q.tsq"
+
+# Headline: spanish + unaccent(c.texto) para resaltar sin acentos
 FTS_HEADLINE = (
-    "ts_headline('es_unaccent', c.texto, q.tsq, "
+    "ts_headline('spanish', unaccent(c.texto), q.tsq, "
     "'MaxFragments=2, MinWords=6, MaxWords=22, StartSel=<b>, StopSel=</b>')"
 )
-TRGM_SIM = "similarity(c.texto, :q)"
-TRGM_PRED = "(c.texto ILIKE ('%%' || :q || '%%') OR c.texto % :q)"
+
+# pg_trgm: ¡casteamos el parámetro a text para evitar 'unknown'!
+TRGM_SIM = "similarity(c.texto, (:q)::text)"
+TRGM_PRED = "(c.texto ILIKE ('%' || :q || '%') OR c.texto % (:q)::text)"
 
 BASE_FROM = """
 FROM documentos_chunks c
 JOIN documentos d ON d.id = c.doc_id
 """
+
 
 @router.get("/buscar2", dependencies=[Depends(require_cliente)])
 @router.get("/buscar2/", dependencies=[Depends(require_cliente)])
@@ -90,10 +107,12 @@ def buscar2(
 
     eng: Engine = _normalize_engine(engine)
 
-    # Valor correcto para el filtro 'tipo' (texto plano del enum) o None
-    tipo_value: Optional[str] = tipo.value if isinstance(tipo, DocType) else (tipo if isinstance(tipo, str) else None)
+    # Filtro tipo (string o None)
+    tipo_value: Optional[str] = (
+        tipo.value if isinstance(tipo, DocType) else (tipo if isinstance(tipo, str) else None)
+    )
 
-    # construir CTE/where/score/headline
+    # Construir CTE/where/score/headline
     sql_cte = ""
     where_pred = ""
     score_expr = ""
@@ -102,18 +121,19 @@ def buscar2(
         "q": q_norm,
         "limit": limit,
         "offset": offset,
-        "tipo": tipo_value,   # <- clave: 'lineamiento', 'norma', etc. (no 'DocType.lineamiento')
+        "tipo": tipo_value,
         "full_page": full_page,
     }
 
     if eng in ("web", "fts"):
-        sql_cte = "WITH q AS (SELECT plainto_tsquery('es_unaccent', :q) AS tsq)\n"
+        # web se comporta como FTS "plainto_tsquery"
+        sql_cte = "WITH q AS (SELECT plainto_tsquery('spanish', unaccent(:q)) AS tsq)\n"
         where_pred = FTS_MATCH
         score_expr = FTS_RANK
         headline_expr = FTS_HEADLINE
 
     elif eng == "phrase":
-        sql_cte = "WITH q AS (SELECT phraseto_tsquery('es_unaccent', :q) AS tsq)\n"
+        sql_cte = "WITH q AS (SELECT phraseto_tsquery('spanish', unaccent(:q)) AS tsq)\n"
         where_pred = FTS_MATCH
         score_expr = FTS_RANK
         headline_expr = FTS_HEADLINE
@@ -123,26 +143,26 @@ def buscar2(
         if not tsq_str:
             raise HTTPException(status_code=400, detail="No hay tokens válidos para proximidad.")
         params["tsq_str"] = tsq_str
-        sql_cte = "WITH q AS (SELECT to_tsquery('es_unaccent', :tsq_str) AS tsq)\n"
+        sql_cte = "WITH q AS (SELECT to_tsquery('spanish', :tsq_str) AS tsq)\n"
         where_pred = FTS_MATCH
         score_expr = FTS_RANK
         headline_expr = FTS_HEADLINE
 
     elif eng == "trgm":
-        # headline con plainto_tsquery para resaltar
-        sql_cte = "WITH q AS (SELECT plainto_tsquery('es_unaccent', :q) AS tsq)\n"
+        # CTE 'q' solo para que ts_headline funcione igual
+        sql_cte = "WITH q AS (SELECT plainto_tsquery('spanish', unaccent(:q)) AS tsq)\n"
         where_pred = TRGM_PRED
         score_expr = TRGM_SIM
         headline_expr = FTS_HEADLINE
 
     elif eng == "hybrid":
-        sql_cte = "WITH q AS (SELECT plainto_tsquery('es_unaccent', :q) AS tsq)\n"
+        sql_cte = "WITH q AS (SELECT plainto_tsquery('spanish', unaccent(:q)) AS tsq)\n"
         where_pred = f"({FTS_MATCH} OR {TRGM_PRED})"
+        # ponderación simple (ajusta pesos si lo deseas)
         score_expr = f"(0.7*{FTS_RANK} + 0.3*{TRGM_SIM})"
         headline_expr = FTS_HEADLINE
 
     # -------- COUNT --------
-    # Comparar enum con texto: casteamos d.tipo::text
     count_sql = (
         sql_cte
         + "SELECT COUNT(*) AS n\n"
@@ -157,7 +177,7 @@ def buscar2(
         return {"query": q_norm, "engine": eng, "count": 0, "results": [], "facets": []}
 
     # -------- FACETS --------
-    # Facetas por tipo sin filtrar por 'tipo' (para mostrar distribución global del query)
+    # Facetas por tipo (no aplicamos el filtro 'tipo' para mostrar la distribución global sobre la query)
     facets_sql = (
         sql_cte
         + "SELECT d.tipo::text AS tipo, COUNT(*) AS c\n"
@@ -191,7 +211,7 @@ def buscar2(
         + "WHERE "
         + where_pred
         + " AND (:tipo IS NULL OR d.tipo::text = :tipo)\n"
-        + "ORDER BY score DESC NULLS LAST, d.id, c.pagina\n"
+        + "ORDER BY score DESC NULLS LAST, d.id, c.pagina, c.id\n"
         + "LIMIT :limit OFFSET :offset"
     )
 
@@ -199,20 +219,22 @@ def buscar2(
 
     results: List[SearchResult] = []
     for r in rows:
-        results.append({
-            "doc_id": int(r["doc_id"]),
-            "chunk_id": int(r["chunk_id"]),
-            "pagina": int(r["pagina"]),
-            "titulo": r["titulo"],
-            "tipo": r["tipo"],
-            "nombre_archivo": r["nombre_archivo"],
-            "ruta_relativa": r["ruta_relativa"],
-            "size_bytes": int(r["size_bytes"]) if r["size_bytes"] is not None else 0,
-            "num_paginas": int(r["num_paginas"]) if r["num_paginas"] is not None else None,
-            "score": float(r["score"]) if r["score"] is not None else None,
-            "snippet": r["snippet"] or "",
-            **({"page_text": r["page_text"]} if full_page else {}),
-        })
+        results.append(
+            {
+                "doc_id": int(r["doc_id"]),
+                "chunk_id": int(r["chunk_id"]),
+                "pagina": int(r["pagina"]),
+                "titulo": r["titulo"],
+                "tipo": r["tipo"],
+                "nombre_archivo": r["nombre_archivo"],
+                "ruta_relativa": r["ruta_relativa"],
+                "size_bytes": int(r["size_bytes"]) if r["size_bytes"] is not None else 0,
+                "num_paginas": int(r["num_paginas"]) if r["num_paginas"] is not None else None,
+                "score": float(r["score"]) if r["score"] is not None else None,
+                "snippet": r["snippet"] or "",
+                **({"page_text": r["page_text"]} if full_page else {}),
+            }
+        )
 
     return {
         "query": q_norm,

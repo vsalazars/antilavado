@@ -33,6 +33,8 @@ import {
   SheetDescription,
 } from "@/components/ui/sheet";
 
+import { askCliente, type AskApiResponse, type AskCitation as AskCitationBase } from "@/lib/api";
+
 /* -------------------- Tipos -------------------- */
 type UserRole = "administrador" | "cliente";
 type User = { id: number; nombre: string; apellidos: string; correo: string; rol: UserRole };
@@ -56,6 +58,13 @@ type Facet = { tipo: DocType; c: number };
 type Engine = "web" | "phrase" | "prox" | "trgm" | "hybrid";
 type SearchResponse = {
   query: string; engine: Engine; count: number; results: SearchResult[]; facets?: Facet[];
+};
+
+// Extiende el tipo de cita del back para poder mostrar nombre del documento si viene/lo derivamos
+type AskCitation = AskCitationBase & {
+  title?: string | null;
+  tipo?: DocType | null;
+  nombre_archivo?: string | null;
 };
 
 const DOC_TYPES: DocType[] = ["norma", "lineamiento", "guia", "manual", "procedimiento"];
@@ -97,6 +106,49 @@ function buildNativePdfUrl(filePath: string, page?: number, zoom?: string) {
   return h ? `${absoluteFile}#${h}` : absoluteFile;
 }
 
+/* --- Resaltado inteligente (acentos + stopwords + multi-término) para Búsqueda --- */
+const ES_STOPWORDS = new Set([
+  "el","la","los","las","un","una","unos","unas","de","del","al","a","ante","bajo","cabe","con","contra",
+  "desde","durante","en","entre","hacia","hasta","mediante","para","por","según","sin","so","sobre","tras",
+  "y","o","u","ni","que","como","cual","cuál","cuales","cuáles","quien","quién","quienes","quiénes","cuyo",
+  "cuyos","cuyas","cuando","cuándo","donde","dónde","qué","se","su","sus","mi","mis","tu","tus","le","les",
+  "lo","nos","os","ya","no","sí","más","menos","muy","también","solo","sólo","esto","esta","este","estos",
+  "estas","eso","esa","ese","esos","esas","aquel","aquella","aquellos","aquellas","al","del","me","te"
+]);
+function stripDiacritics(s: string) {
+  return s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+function accentClass(ch: string) {
+  const map: Record<string, string> = {
+    a: "aáàäâãå",
+    e: "eéèëê",
+    i: "iíìïî",
+    o: "oóòöôõ",
+    u: "uúùüû",
+    n: "nñ",
+    c: "cç",
+  };
+  const lower = ch.toLowerCase();
+  const set = map[lower];
+  if (!set) return ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const cls = Array.from(new Set(set + set.toUpperCase())).join("");
+  return `[${cls}]`;
+}
+function tokenToAccentRegex(token: string) {
+  const safe = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return safe.replace(/./g, (c) => accentClass(c));
+}
+function highlightSmart(text: string, query: string) {
+  const raw = (query || "").toLowerCase();
+  const tokens = (stripDiacritics(raw).match(/[a-z0-9áéíóúüñ]+/gi) || [])
+    .filter((t) => t.length >= 3 && !ES_STOPWORDS.has(t));
+  if (tokens.length === 0) return escapeHtml(text);
+  const parts = tokens.map(tokenToAccentRegex);
+  const re = new RegExp(`(${parts.join("|")})`, "gi");
+  const safeHtml = escapeHtml(text);
+  return safeHtml.replace(re, "<mark>$1</mark>");
+}
+
 /* -------------------- Página -------------------- */
 export default function ClienteDashboardPage() {
   const router = useRouter();
@@ -120,19 +172,26 @@ export default function ClienteDashboardPage() {
   // Búsqueda avanzada
   const [q, setQ] = useState("");
   const [searchQ, setSearchQ] = useState("");
-  // Simplificado: solo usamos "hybrid" (tipo Google) y "phrase" (exacta)
   const [engine, setEngine] = useState<Engine>("hybrid");
   const [filterTipo, setFilterTipo] = useState<DocType | null>(null);
   const [searchBusy, setSearchBusy] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchData, setSearchData] = useState<SearchResponse | null>(null);
 
-  // Metadatos (sheet) y PDF (modal)
-  const [metaOpen, setMetaOpen] = useState(false);
+  // PDF (Sheet)
   const [pdfOpen, setPdfOpen] = useState(false);
 
-  // “Ver página completa” en resultados (usa page_text si lo trae el backend)
+  // “Ver página completa” (solo resultados de búsqueda)
   const [showFullPage, setShowFullPage] = useState(true);
+
+  /* === Ask (IA) === */
+  const [askQ, setAskQ] = useState("");
+  const [askK, setAskK] = useState(8);
+  const [askDiversity, setAskDiversity] = useState(true);
+  const [askLoading, setAskLoading] = useState(false);
+  const [askError, setAskError] = useState<string | null>(null);
+  const [askAnswer, setAskAnswer] = useState<string | null>(null);
+  const [askCitations, setAskCitations] = useState<AskCitation[] | null>(null);
 
   // Sesión
   useEffect(() => {
@@ -242,6 +301,35 @@ export default function ClienteDashboardPage() {
     setSelectedPage(1);
     setPdfOpen(true);
   }
+  function openPdfFromCitation(c: AskCitation) {
+    const d = byId.get(c.doc_id) || null;
+    if (!d) return;
+    setSelectedDoc(d);
+    setSelectedPage(c.page > 0 ? c.page : 1);
+    setPdfOpen(true);
+  }
+
+  // Ask (IA)
+  async function callAsk() {
+    const q = askQ.trim();
+    if (!q) {
+      setAskError("Escribe una pregunta.");
+      return;
+    }
+    setAskLoading(true);
+    setAskError(null);
+    setAskAnswer(null);
+    setAskCitations(null);
+    try {
+      const data = await askCliente({ qtext: q, k: askK, diversity_by_doc: askDiversity });
+      setAskAnswer(data.answer);
+      setAskCitations((data.citations || []) as AskCitation[]);
+    } catch (e: any) {
+      setAskError(e?.message || "No fue posible obtener la respuesta.");
+    } finally {
+      setAskLoading(false);
+    }
+  }
 
   // Texto mostrado en el estado según motor simple
   const ENGINE_SIMPLE_LABEL = {
@@ -339,189 +427,309 @@ export default function ClienteDashboardPage() {
               </CardContent>
             </Card>
 
-            {/* Col 2: Búsqueda y resultados */}
-            <Card className="overflow-hidden">
-              <CardHeader className="border-b">
-                <CardTitle className="text-base flex items-center gap-2">
-                  <Search className="h-4 w-4" /> Buscar dentro del almacén
-                </CardTitle>
+            {/* Col 2: Preguntar (IA) + Búsqueda */}
+            <div className="space-y-4">
+              {/* === Ask (IA) === */}
+              <Card className="overflow-hidden">
+                <CardHeader className="border-b">
+                  <CardTitle className="text-base flex items-center gap-2">
+                    <Search className="h-4 w-4" /> Preguntar (IA) sobre el contenido
+                  </CardTitle>
 
-                {/* Query + motor simplificado */}
-                <div className="mt-2 flex items-center gap-2 flex-wrap">
-                  <Input
-                    value={searchQ}
-                    onChange={(e) => setSearchQ(e.target.value)}
-                    placeholder='Ej. "beneficiario controlador"'
-                    className="max-w-xl"
-                  />
-                  {searchQ ? (
-                    <Button variant="ghost" size="icon" aria-label="Limpiar" onClick={() => setSearchQ("")}>
-                      <X className="h-4 w-4" />
-                    </Button>
-                  ) : null}
-
-                  <div className="flex items-stretch gap-1 flex-wrap">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={engine === "hybrid" ? "default" : "outline"}
-                      onClick={() => setEngine("hybrid")}
-                      className="h-9 px-3 py-2"
-                    >
-                      <div className="flex flex-col leading-tight items-start">
-                        <span className="text-[12px] font-medium">Búsqueda</span>
-                        <span className="text-[10px] text-muted-foreground">Mejor resultado</span>
-                      </div>
+                  <div className="mt-2 flex items-center gap-2 flex-wrap">
+                    <Input
+                      value={askQ}
+                      onChange={(e) => setAskQ(e.target.value)}
+                      placeholder='Ej. "¿Cuál es el umbral de aviso para operaciones en efectivo?"'
+                      className="max-w-xl"
+                    />
+                    <Button type="button" onClick={callAsk} disabled={askLoading}>
+                      {askLoading ? "Consultando…" : "Preguntar"}
                     </Button>
 
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={engine === "phrase" ? "default" : "outline"}
-                      onClick={() => setEngine("phrase")}
-                      className="h-9 px-3 py-2"
-                    >
-                      <div className="flex flex-col leading-tight items-start">
-                        <span className="text-[12px] font-medium">Coincidencia exacta</span>
-                        <span className="text-[10px] text-muted-foreground">Frase textual</span>
-                      </div>
-                    </Button>
+                    <div className="flex items-center gap-3 text-xs text-muted-foreground">
+                      <label className="flex items-center gap-2">
+                        Top-K:
+                        <Input
+                          type="number"
+                          min={1}
+                          max={20}
+                          value={askK}
+                          onChange={(e) => setAskK(Math.max(1, Math.min(20, Number(e.target.value) || 1)))}
+                          className="w-16 h-8"
+                        />
+                      </label>
+                      <label className="flex items-center gap-2">
+                        Diversificar por documento
+                        <Switch checked={askDiversity} onCheckedChange={setAskDiversity} />
+                      </label>
+                    </div>
+
+                    {askError && <div className="text-sm text-red-600 mt-1">{askError}</div>}
                   </div>
-                </div>
+                </CardHeader>
 
-                {/* Estado y switches */}
-                <div className="mt-2 flex items-center justify-between">
-                  <div className="text-xs text-muted-foreground">
-                    {searchBusy ? "Buscando…" : searchData ? `${searchData.count} resultados` : "—"}
-                    {searchData?.engine ? (
-                      <span className="ml-2">
-                        · Modo: <b>{ENGINE_SIMPLE_LABEL[searchData.engine as "hybrid" | "phrase"] ?? "Tipo Google"}</b>
-                      </span>
+                <CardContent className="p-0">
+                  <div className="p-4 space-y-3">
+                    {askAnswer ? (
+                      <>
+                        {/* Respuesta breve de la IA (si el modelo devuelve viñetas, se muestran tal cual) */}
+                        <div className="prose prose-sm max-w-none">
+                          <div className="whitespace-pre-wrap">{askAnswer}</div>
+                        </div>
+
+                        {askCitations && askCitations.length > 0 && (
+                          <>
+                            <Separator className="my-2" />
+                            <div className="text-xs text-muted-foreground mb-1">Citas:</div>
+                            <ul className="space-y-2">
+                              {askCitations.map((c) => {
+                                const doc = byId.get(c.doc_id) || null;
+                                const title = c.title ?? doc?.titulo ?? `Documento ${c.doc_id}`;
+                                const tipo = (c.tipo as DocType) ?? doc?.tipo ?? undefined;
+                                const href =
+                                  c.url ??
+                                  buildNativePdfUrl(
+                                    `/api/files/${(tipo ?? doc?.tipo ?? "norma")}/${encodeURIComponent(c.nombre_archivo ?? doc?.nombre_archivo ?? "")}`,
+                                    c.page,
+                                    "page-width"
+                                  );
+
+                                return (
+                                  <li key={`${c.doc_id}-${c.chunk_id}-${c.start_offset}`}>
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      {tipo ? (
+                                        <Badge variant="secondary" className="capitalize shrink-0">
+                                          {tipo}
+                                        </Badge>
+                                      ) : null}
+                                      <span className="text-sm font-medium truncate max-w-[48ch]" title={title}>
+                                        {title}
+                                      </span>
+                                      <span className="ml-2 text-xs text-muted-foreground shrink-0">
+                                        pág. {c.page} · score {Number.isFinite(c.score) ? c.score.toFixed(3) : "—"}
+                                      </span>
+
+                                      <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="sm"
+                                        className="h-7 px-2 ml-auto"
+                                        onClick={() => openPdfFromCitation(c)}
+                                        title="Abrir en visor lateral"
+                                      >
+                                        <Highlighter className="h-3.5 w-3.5" />
+                                        Ver en el documento
+                                      </Button>
+
+                                      <a
+                                        className="text-xs underline shrink-0"
+                                        href={href}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        title="Abrir en nueva pestaña"
+                                      >
+                                        Abrir PDF (pág. {c.page})
+                                      </a>
+                                    </div>
+
+                                    {/* IMPORTANTE: ya NO mostramos el párrafo/snippet de la cita en Ask (IA) */}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      <div className="text-sm text-muted-foreground">
+                        Escribe tu pregunta y presiona <b>Preguntar</b>. Se consultará el motor híbrido (FTS/TRGM+vector) y el modelo devolverá respuesta con citas.
+                      </div>
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
+
+              {/* === Búsqueda === */}
+              <Card className="overflow-hidden">
+                <CardHeader className="border-b">
+                  <CardTitle className="text-base flex items-center gap-2">
+                    <Search className="h-4 w-4" /> Buscar dentro del almacén
+                  </CardTitle>
+
+                  {/* Query + motor simplificado */}
+                  <div className="mt-2 flex items-center gap-2 flex-wrap">
+                    <Input
+                      value={searchQ}
+                      onChange={(e) => setSearchQ(e.target.value)}
+                      placeholder='Ej. "beneficiario controlador"'
+                      className="max-w-xl"
+                    />
+                    {searchQ ? (
+                      <Button variant="ghost" size="icon" aria-label="Limpiar" onClick={() => setSearchQ("")}>
+                        <X className="h-4 w-4" />
+                      </Button>
                     ) : null}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-muted-foreground">Ver página completa</span>
-                    <Switch checked={showFullPage} onCheckedChange={setShowFullPage} />
-                  </div>
-                </div>
 
-                {/* Facetas (chips por tipo) */}
-                {searchData?.facets && searchData.facets.length > 0 && (
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={!filterTipo ? "default" : "outline"}
-                      onClick={() => setFilterTipo(null)}
-                      className="h-7"
-                    >
-                      Todos
-                      <span className="ml-2 rounded bg-background/50 px-1 text-[10px]">
-                        {searchData.facets.reduce((acc, f) => acc + f.c, 0)}
-                      </span>
-                    </Button>
-                    {DOC_TYPES.map((t) => {
-                      const f = searchData.facets!.find((x) => x.tipo === t);
-                      const c = f?.c ?? 0;
-                      return (
-                        <Button
-                          key={t}
-                          type="button"
-                          size="sm"
-                          variant={filterTipo === t ? "default" : "outline"}
-                          onClick={() => setFilterTipo(filterTipo === t ? null : t)}
-                          className="h-7 capitalize"
-                          disabled={c === 0}
-                        >
-                          {t}
-                          <span className="ml-2 rounded bg-background/50 px-1 text-[10px]">{c}</span>
-                        </Button>
-                      );
-                    })}
+                    <div className="flex items-stretch gap-1 flex-wrap">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={engine === "hybrid" ? "default" : "outline"}
+                        onClick={() => setEngine("hybrid")}
+                        className="h-9 px-3 py-2"
+                      >
+                        <div className="flex flex-col leading-tight items-start">
+                          <span className="text-[12px] font-medium">Búsqueda</span>
+                          <span className="text-[10px] text-muted-foreground">Mejor resultado</span>
+                        </div>
+                      </Button>
+
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={engine === "phrase" ? "default" : "outline"}
+                        onClick={() => setEngine("phrase")}
+                        className="h-9 px-3 py-2"
+                      >
+                        <div className="flex flex-col leading-tight items-start">
+                          <span className="text-[12px] font-medium">Coincidencia exacta</span>
+                          <span className="text-[10px] text-muted-foreground">Frase textual</span>
+                        </div>
+                      </Button>
+                    </div>
                   </div>
-                )}
 
-                {searchError && <div className="text-sm text-red-600 mt-2">{searchError}</div>}
-              </CardHeader>
+                  {/* Estado y switches */}
+                  <div className="mt-2 flex items-center justify-between">
+                    <div className="text-xs text-muted-foreground">
+                      {searchBusy ? "Buscando…" : searchData ? `${searchData.count} resultados` : "—"}
+                      {searchData?.engine ? (
+                        <span className="ml-2">
+                          · Modo: <b>{ENGINE_SIMPLE_LABEL[searchData.engine as "hybrid" | "phrase"] ?? "Tipo Google"}</b>
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-muted-foreground">Ver página completa</span>
+                      <Switch checked={showFullPage} onCheckedChange={setShowFullPage} />
+                    </div>
+                  </div>
 
-              <CardContent className="p-0">
-                <ScrollArea className="h-[75vh]">
-                  {!searchData ? (
-                    <div className="p-4 text-sm text-muted-foreground">Escribe una consulta para buscar dentro del contenido.</div>
-                  ) : searchData.count === 0 ? (
-                    <div className="p-4 text-sm text-muted-foreground">Sin resultados.</div>
-                  ) : (
-                    <ul className="divide-y">
-                      {searchData.results.map((r) => {
-                        const pageHtml = r.page_text ? highlightClient(r.page_text, searchData.query) : "";
+                  {/* Facetas (chips por tipo) */}
+                  {searchData?.facets && searchData.facets.length > 0 && (
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={!filterTipo ? "default" : "outline"}
+                        onClick={() => setFilterTipo(null)}
+                        className="h-7"
+                      >
+                        Todos
+                        <span className="ml-2 rounded bg-background/50 px-1 text-[10px]">
+                          {searchData.facets.reduce((acc, f) => acc + f.c, 0)}
+                        </span>
+                      </Button>
+                      {DOC_TYPES.map((t) => {
+                        const f = searchData.facets!.find((x) => x.tipo === t);
+                        const c = f?.c ?? 0;
                         return (
-                          <li key={r.chunk_id} className="p-3 hover:bg-muted/60">
-                            <div className="flex items-center gap-2">
-                              <Badge variant="secondary" className="capitalize">{r.tipo}</Badge>
-                              <button
-                                type="button"
-                                className="font-medium truncate text-left"
-                                onClick={() => openPdfFromResult(r)}
-                                title="Abrir en visor"
-                              >
-                                {r.titulo}
-                              </button>
-                              <span className="ml-auto text-xs text-muted-foreground">pág. {r.pagina}</span>
-                            </div>
-
-                            <div className="mt-1 text-[11px] text-muted-foreground">
-                              {r.nombre_archivo} · {humanSize(r.size_bytes)}
-                              {typeof r.score === "number" ? ` · score ${r.score.toFixed(3)}` : ""}
-                            </div>
-
-                            <div className="mt-2 rounded-md border bg-muted/30 p-2">
-                              {showFullPage && r.page_text ? (
-                                <div
-                                  className="text-sm leading-relaxed whitespace-pre-wrap break-words"
-                                  dangerouslySetInnerHTML={{ __html: pageHtml }}
-                                />
-                              ) : (
-                                <div
-                                  className="text-sm leading-relaxed whitespace-pre-wrap break-words"
-                                  dangerouslySetInnerHTML={{ __html: r.snippet }}
-                                />
-                              )}
-
-                              <div className="mt-2 flex items-center gap-2">
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="sm"
-                                  className="h-7 px-2 inline-flex items-center gap-1"
-                                  onClick={() => openPdfFromResult(r)}
-                                  title="Abrir PDF (página coincidente)"
-                                >
-                                  <Highlighter className="h-3.5 w-3.5" />
-                                  Ver en el documento
-                                </Button>
-
-                                {/* Acceso directo al visor nativo */}
-                                <a
-                                  href={buildNativePdfUrl(`/api/files/${r.tipo}/${encodeURIComponent(r.nombre_archivo)}`, r.pagina, "page-width")}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="text-xs underline ml-2"
-                                >
-                                  Abrir PDF en pestaña (pág. {r.pagina})
-                                </a>
-                              </div>
-                            </div>
-                          </li>
+                          <Button
+                            key={t}
+                            type="button"
+                            size="sm"
+                            variant={filterTipo === t ? "default" : "outline"}
+                            onClick={() => setFilterTipo(filterTipo === t ? null : t)}
+                            className="h-7 capitalize"
+                            disabled={c === 0}
+                          >
+                            {t}
+                            <span className="ml-2 rounded bg-background/50 px-1 text-[10px]">{c}</span>
+                          </Button>
                         );
                       })}
-                    </ul>
+                    </div>
                   )}
-                </ScrollArea>
-              </CardContent>
-            </Card>
+
+                  {searchError && <div className="text-sm text-red-600 mt-2">{searchError}</div>}
+                </CardHeader>
+
+                <CardContent className="p-0">
+                  <ScrollArea className="h-[75vh]">
+                    {!searchData ? (
+                      <div className="p-4 text-sm text-muted-foreground">Escribe una consulta para buscar dentro del contenido.</div>
+                    ) : searchData.count === 0 ? (
+                      <div className="p-4 text-sm text-muted-foreground">Sin resultados.</div>
+                    ) : (
+                      <ul className="divide-y">
+                        {searchData.results.map((r) => {
+                          const paragraphHtml = showFullPage && r.page_text
+                            ? highlightSmart(r.page_text, searchData.query)
+                            : highlightSmart(r.snippet, searchData.query);
+
+                          return (
+                            <li key={r.chunk_id} className="p-3 hover:bg-muted/60">
+                              <div className="flex items-center gap-2">
+                                <Badge variant="secondary" className="capitalize">{r.tipo}</Badge>
+                                <button
+                                  type="button"
+                                  className="font-medium truncate text-left"
+                                  onClick={() => openPdfFromResult(r)}
+                                  title="Abrir en visor"
+                                >
+                                  {r.titulo}
+                                </button>
+                                <span className="ml-auto text-xs text-muted-foreground">pág. {r.pagina}</span>
+                              </div>
+
+                              <div className="mt-1 text-[11px] text-muted-foreground">
+                                {r.nombre_archivo} · {humanSize(r.size_bytes)}
+                                {typeof r.score === "number" ? ` · score ${r.score.toFixed(3)}` : ""}
+                              </div>
+
+                              <div className="mt-2 rounded-md border bg-muted/30 p-2">
+                                <div
+                                  className="text-sm leading-relaxed whitespace-pre-wrap break-words"
+                                  dangerouslySetInnerHTML={{ __html: paragraphHtml }}
+                                />
+
+                                <div className="mt-2 flex items-center gap-2">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 px-2 inline-flex items-center gap-1"
+                                    onClick={() => openPdfFromResult(r)}
+                                    title="Abrir PDF (página coincidente)"
+                                  >
+                                    <Highlighter className="h-3.5 w-3.5" />
+                                    Ver en el documento
+                                  </Button>
+
+                                  {/* Acceso directo al visor nativo */}
+                                  <a
+                                    href={buildNativePdfUrl(`/api/files/${r.tipo}/${encodeURIComponent(r.nombre_archivo)}`, r.pagina, "page-width")}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="text-xs underline ml-2"
+                                  >
+                                    Abrir PDF en pestaña (pág. {r.pagina})
+                                  </a>
+                                </div>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </ScrollArea>
+                </CardContent>
+              </Card>
+            </div>
           </section>
 
-          {/* === MODAL PDF (Sheet ancho casi full) === */}
+          {/* === VISOR PDF (sin resaltado interno) === */}
           <Sheet open={pdfOpen} onOpenChange={setPdfOpen}>
             <SheetContent
               side="right"
@@ -565,7 +773,7 @@ export default function ClienteDashboardPage() {
                   )}
                 </div>
 
-                {/* Visor PDF nativo */}
+                {/* PDF embebido */}
                 <div className="flex-1 border-t">
                   {selectedDoc ? (() => {
                     const src = buildNativePdfUrl(

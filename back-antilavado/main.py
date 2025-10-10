@@ -17,6 +17,7 @@ from app.routers import search as search_routes
 from app.routers import admin_index as admin_index_routes
 from app.routers import cliente_search as cliente_search_routes
 from app.routers import cliente_busqueda as cliente_busqueda_routes  # <-- NUEVO
+from app.routers import cliente_ask
 
 
 
@@ -50,6 +51,7 @@ app.include_router(search_routes.router)
 app.include_router(admin_index_routes.router)
 app.include_router(cliente_search_routes.router)
 app.include_router(cliente_busqueda_routes.router)  # <-- NUEVO
+app.include_router(cliente_ask.router)
 
 
 
